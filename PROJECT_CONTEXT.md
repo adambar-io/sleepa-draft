@@ -60,15 +60,18 @@ The owner stated only "same round as drafted"; the other two parts were read fro
 2026) of this exact rule against every real keeper in the league's 2025 and 2026 drafts, with each prior season's
 transactions: **43 of 44 match**. Pickups confirmed by Jaxon Smith-Njigba (R10, dropped, re-added → kept R16) and
 Baker Mayfield (undrafted → R16); trades keeping cost by Terry McLaurin, Christian McCaffrey and Derrick Henry.
-The one miss: Caleb Williams went R13 in 2025, was traded in week 6, and was kept in 2026 at R16. Either the
-commissioner moved him, or traded-for players reset in some cases. Ask the owner before changing the rule.
+The one miss: Caleb Williams went R13 in 2025, was traded in week 6, and was kept in 2026 at R16. The owner confirmed
+(Dec 29 2026) that a trade never resets the round, so he is a one-off: set such a keeper's round by hand. The
+dropped-and-re-added rule is still read from the data only.
 
 Placement (`placeKeepers`): the pinned pick if any, else the team's own pick in the cost round, else the nearest
 EARLIER round it owns (a keeper never gets cheaper by moving), else the nearest later one. Two keepers in one round:
 the second moves up a round. Moves are listed above the board ("N keepers moved off their cost round").
 
 Suggested keepers: per team, the players who save the most picks: (cost round − 0.5) × teams − rank, up to
-`max_keepers`, skipping anyone more than a round's worth worse than the pick they cost.
+`max_keepers`, skipping anyone more than a round's worth worse than the pick they cost. They are recomputed on every
+rule, cost, ranking or roster change, except for teams whose keepers were changed by hand (`cfg.edited`). The ranking
+likewise follows `defaultSource` until one is chosen (`cfg.srcSet`).
 
 ## Rankings (`pool.json`)
 
@@ -76,7 +79,11 @@ Suggested keepers: per team, the players who save the most picks: (cost round �
   `api.sleeper.app/projections/nfl/<season>?season_type=regular&position[]=…` (CORS *, no key; ~7 MB for every
   position, so the Action trims it). Per player `adp_ppr / adp_half_ppr / adp_std / adp_2qb / adp_dynasty_* /
   adp_rookie / adp_idp`; **999 = no ADP**. The build takes the newest season with real ADP (2027 returns
-  `stats: {}` until 2027 drafts start, so 2026 for now). Also `pts_ppr / pts_half_ppr / pts_std` season projections.
+  `stats: {}` until 2027 drafts start; 2027 ADP appeared Dec 3 2026).
+- **Season projections** `pts_ppr / pts_half_ppr / pts_std`, same endpoint. They arrive months after ADP, so the build
+  takes the newest season with at least 300 projected players (`proj.season`, 2026 for now) and the recap names it.
+- **Guard** (`check_pool`): the build fails, leaving the old pool live, if fewer than 300 players have projections or
+  the pool or its projections shrink by more than 30 %. `python build_pool.py --force` overrides.
 - **FantasyPros ECR** via DynastyProcess `db_fpecr_latest.csv` (weekly), overall pages only: ROS PPR, superflex,
   dynasty, dynasty superflex, rookies, and the preseason draft cheat sheets when FantasyPros publishes them. Matched
   by `fantasypros_id` → `sleeper_id` in DynastyProcess `db_playerids.csv` (which also gives birthdates); defenses

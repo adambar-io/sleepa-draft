@@ -12,7 +12,11 @@ Sources (all public, no keys):
     has them. Data (c) FantasyPros. Matched to Sleeper ids through DynastyProcess db_playerids.csv, which also gives
     birthdates (for age).
 
-Output: {generated, adp: {season, n}, ecr: {key: {page, scraped, n}}, players: {sleeper_id: {...}}}
+Projections appear months after ADP does, so they come from the newest season that has them (proj.season), which can
+be older than the ADP's. The build refuses to write a pool that lost its projections or shrank sharply (check_pool);
+--force overrides that after a human has looked.
+
+Output: {generated, adp: {season, n}, proj: {season, n}, ecr: {key: {page, scraped, n}}, players: {sleeper_id: {...}}}
   player: n name, p position, t team, x years in the league, b birthdate, a {format: Sleeper ADP},
           pts {ppr, half, std} Sleeper season projection, e {key: FantasyPros overall rank}
 Skips rewriting when only `generated` would change.
@@ -30,6 +34,8 @@ ECR_PAGES = {  # key -> FantasyPros page (overall pages only; positional pages a
     'ros': '/nfl/rankings/ros-ppr-overall.php', 'dyn': '/nfl/rankings/dynasty-overall.php',
     'dynsf': '/nfl/rankings/dynasty-superflex.php', 'rook': '/nfl/rankings/rookies.php'}
 OUT = 'pool.json'
+MIN_PTS = 300    # a season counts as projected, and a pool as publishable, from this many players with points
+MIN_KEEP = 0.7   # a new pool must keep at least this share of the old one
 
 
 def get(url, timeout=120):
@@ -46,19 +52,48 @@ def real_adp(rows):
     return sum(1 for e in rows if ((e.get('stats') or {}).get('adp_ppr') or 999) < 999)
 
 
+def real_pts(rows):
+    return sum(1 for e in rows if ((e.get('stats') or {}).get('pts_ppr') or 0) > 0)
+
+
+def check_pool(old, new):
+    """Reasons not to publish `new` over `old` (empty list = fine). On Dec 3 2026 the pool silently halved and lost
+    every projection when the ADP season rolled over; this stops the next one."""
+    def pts(d):
+        return sum(1 for p in d.get('players', {}).values() if p.get('pts'))
+    problems = []
+    n_new, n_old = len(new['players']), len((old or {}).get('players', {}))
+    if pts(new) < MIN_PTS:
+        problems.append(f'only {pts(new)} players have projected points (need {MIN_PTS})')
+    if n_new < MIN_KEEP * n_old:
+        problems.append(f'the pool would shrink from {n_old} to {n_new} players')
+    if old and pts(new) < MIN_KEEP * pts(old):
+        problems.append(f'players with projections would drop from {pts(old)} to {pts(new)}')
+    return problems
+
+
 def main():
     state = json.loads(get('https://api.sleeper.app/v1/state/nfl'))
     base = int(state.get('league_create_season') or state['season'])
     nfl = int(state.get('season') or base)
-    rows, season = None, None
+    rows, season, proj_rows, proj_season = None, None, None, None
     # newest first; around the rollover league_create_season moves ahead of the season with real ADP
     for s in sorted({base + 1, base, nfl, nfl - 1}, reverse=True):
         r = sleeper_season(s)
-        if real_adp(r) >= 100:
+        if rows is None and real_adp(r) >= 100:
             rows, season = r, s
+        if proj_rows is None and real_pts(r) >= MIN_PTS:
+            proj_rows, proj_season = r, s
+        if rows is not None and proj_rows is not None:
             break
     if rows is None:
         sys.exit('No season with Sleeper ADP found')
+    if proj_rows is None:
+        sys.exit('No season with Sleeper projections found')
+    proj = {str(e.get('player_id')): e.get('stats') or {} for e in proj_rows}
+    have = {str(e.get('player_id')) for e in rows}
+    # anyone only the projection season lists still belongs in the pool; his ADP there is stale, so leave it out
+    rows = rows + [dict(e, stats={}) for e in proj_rows if str(e.get('player_id')) not in have]
 
     players = {}
     for e in rows:
@@ -68,10 +103,9 @@ def main():
             continue
         adp = {short: round(float(st[k]), 1) for k, short in ADP_KEYS.items()
                if isinstance(st.get(k), (int, float)) and st[k] < 999}
-        pts = {k: round(float(st['pts_' + v]), 1) for k, v in (('ppr', 'ppr'), ('half', 'half_ppr'), ('std', 'std'))
-               if isinstance(st.get('pts_' + v), (int, float))}
-        if not adp and not any(pts.values()):
-            continue
+        pj = proj.get(pid, {})
+        pts = {k: round(float(pj['pts_' + v]), 1) for k, v in (('ppr', 'ppr'), ('half', 'half_ppr'), ('std', 'std'))
+               if isinstance(pj.get('pts_' + v), (int, float))}
         name = (pl.get('first_name', '') + ' ' + pl.get('last_name', '')).strip()
         p = {'n': name, 'p': pos, 't': pl.get('team') or e.get('team') or 'FA'}
         if pl.get('years_exp') is not None:
@@ -124,7 +158,9 @@ def main():
 
     out = {'generated': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%MZ'),
            'adp': {'season': season, 'source': 'Sleeper', 'n': sum(1 for p in players.values() if 'a' in p)},
+           'proj': {'season': proj_season, 'n': sum(1 for p in players.values() if 'pts' in p)},
            'ecr': ecr_meta, 'players': dict(sorted(players.items(), key=lambda kv: (kv[1].get('a', {}).get('ppr', 999), kv[0])))}
+    old = None
     try:
         old = json.load(open(OUT, encoding='utf-8'))
         if {k: v for k, v in old.items() if k != 'generated'} == {k: v for k, v in out.items() if k != 'generated'}:
@@ -132,9 +168,13 @@ def main():
             return
     except (OSError, ValueError):
         pass
+    problems = check_pool(old, out)
+    if problems and '--force' not in sys.argv[1:]:
+        sys.exit('pool.json NOT updated: ' + '; '.join(problems) + '. If this is right, run with --force.')
     with open(OUT, 'w', encoding='utf-8') as f:
         json.dump(out, f, separators=(',', ':'), ensure_ascii=False)
     print(f"pool.json: {len(players)} players, ADP season {season} ({out['adp']['n']} with ADP), "
+          f"projections {proj_season} ({out['proj']['n']}), "
           f"ECR {', '.join(f'{k}={v['n']}' for k, v in ecr_meta.items())}, {unmatched} ECR rows unmatched")
 
 

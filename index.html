@@ -474,7 +474,7 @@
       const tp = await j('/draft/' + targetDraft.draft_id + '/traded_picks').catch(function(){ return []; });
       L.traded = (tp || []).filter(function(t){ return Number(t.season) === target; });
     }
-    const me = teams.find(function(t){ return t.owner === S.user.user_id || t.co.indexOf(S.user.user_id) >= 0; });
+    const me = S.user && teams.find(function(t){ return t.owner === S.user.user_id || t.co.indexOf(S.user.user_id) >= 0; });
     L.myRid = me ? me.rid : teams[0].rid;
     return L;
   }
@@ -484,12 +484,18 @@
     const hasSleeperOrder = L.targetDraft && L.targetDraft.slot_to_roster_id && Object.keys(L.targetDraft.slot_to_roster_id).length === L.teams.length;
     return { v: 1, order: hasSleeperOrder ? 'sleeper' : 'standings', custom: null, seed: Math.floor(Math.random() * 1e9), source: defaultSource(L),
       style: 'normal', speed: 'fast', my: L.myRid, rounds: L.dflt.rounds, type: L.dflt.type, rr: L.dflt.rr,
-      useKeepers: L.kind === 'Keeper', offset: 0, faRound: L.dflt.rounds, dropRule: true, keepers: null, cost: {} };
+      useKeepers: L.kind === 'Keeper', offset: 0, faRound: L.dflt.rounds, dropRule: true, keepers: null, cost: {},
+      srcSet: false, edited: {} }; // srcSet: you chose the ranking; edited: {rid: true} = you chose that team's keepers
   }
   function cfgFor(L){
-    const c = Object.assign(defaultCfg(L), load(K.cfg + L.lid, {}));
+    const saved = load(K.cfg + L.lid, {}), c = Object.assign(defaultCfg(L), saved);
+    // setups saved before these flags existed: 'adp' and 'blend' were the automatic picks, anything else was chosen;
+    // keepers may have been picked by hand, so leave them alone (setup says so and offers a refresh)
+    if(saved.source && saved.srcSet == null) c.srcSet = saved.source !== 'adp' && saved.source !== 'blend';
+    if(saved.keepers && !saved.edited) L.teams.forEach(function(t){ c.edited[t.rid] = true; });
+    if(!c.srcSet) c.source = defaultSource(L); // follows the data, e.g. once Sleeper has ADP for the draft's season
     if(!L.teams.some(function(t){ return t.rid === c.my; })) c.my = L.myRid;
-    if(!sourcesFor(L).some(function(s){ return s.id === c.source; })) c.source = defaultSource(L);
+    if(!sourcesFor(L).some(function(s){ return s.id === c.source; })) { c.source = defaultSource(L); c.srcSet = false; }
     // rosters change every week: saved keepers must still be on that team, and overrides on someone's roster
     if(c.keepers){
       const onTeam = {}; L.teams.forEach(function(t){ onTeam[t.rid] = new Set(t.players); });
@@ -550,10 +556,12 @@
     }).filter(function(x){ return POS.indexOf(x.pos) >= 0; }).sort(function(a, b){ return (b.surplus == null ? -1e9 : b.surplus) - (a.surplus == null ? -1e9 : a.surplus); });
   }
   function ensureKeepers(force){
+    // suggestions follow the rules, costs, rankings and rosters; a team whose keepers you changed stays yours
     const c = S.cfg, L = S.L;
-    if(c.keepers && !force) return;
-    c.keepers = {};
+    if(force) c.edited = {};
+    if(!c.keepers) c.keepers = {};
     L.teams.forEach(function(t){
+      if(c.edited[t.rid] && c.keepers[t.rid]) return;
       c.keepers[t.rid] = E.suggestKeepers(candidates(t).map(function(x){ return { pid: x.pid, rk: x.rk, round: x.round }; }), L.maxKeepers, L.teams.length).map(function(x){ return x.pid; });
     });
   }
@@ -666,7 +674,8 @@
   // projected season points for a roster's starters, with Sleeper's season projection in the league's format
   function projPts(pids){
     const pts = function(i){ return (i.pts && i.pts[S.L.fmt.rec]) || 0; };
-    const players = pids.map(info).map(function(i){ return { pid: i.pid, pos: i.pos, rk: -pts(i), _i: i }; });
+    // most points first; the ranking breaks ties and orders anyone without a projection
+    const players = pids.map(info).map(function(i){ return { pid: i.pid, pos: i.pos, rk: -pts(i) + i.rk / 1e5, _i: i }; });
     const lu = E.lineup(players, S.L.slots);
     let total = 0;
     lu.slots.forEach(function(s){ if(s.pid) total += pts(info(s.pid)); });
@@ -762,6 +771,7 @@
       }).join('') + '</div></div>';
     } else {
       ensureKeepers();
+      const nEd = L.teams.filter(function(t){ return c.edited[t.rid]; }).length;
       const n = Object.keys(c.keepers).reduce(function(s, k){ return s + c.keepers[k].length; }, 0);
       h += '<div class="card"><h2>Keepers <span class="n">' + (c.useKeepers ? n + ' kept · up to ' + L.maxKeepers + ' per team' : 'off') + '</span></h2>';
       if(L.kind !== 'Keeper') h += '<label class="chip" style="display:inline-flex;gap:6px;margin-bottom:10px;cursor:pointer"><input type="checkbox" data-cfg="useKeepers"' + (c.useKeepers ? ' checked' : '') + '> Use keepers (Sleeper lists this league as ' + L.kind.toLowerCase() + ')</label>';
@@ -771,7 +781,8 @@
           '<label class="f">Undrafted pickups cost<select data-cfg="faRound">' + rangeOpts(c.rounds, c.faRound, 'Round ') + '</select></label>' +
           '<label class="chip" style="display:inline-flex;gap:6px;cursor:pointer;min-height:40px;align-items:center"><input type="checkbox" data-cfg="dropRule"' + (c.dropRule ? ' checked' : '') + '> Dropped and re-added = pickup cost</label>' +
           '<button class="btn sm" data-act="suggest">Suggest keepers for every team</button><button class="btn sm" data-act="clear-keepers">Clear all</button></div>';
-        h += '<p class="note" style="margin:0 0 12px">Each team starts with the keepers that save the most picks: where the cost round falls versus where the player ranks (' + escapeHTML(srcs.find(function(s){ return s.id === c.source; }).label) + '). Change any of them, or any cost.</p>';
+        h += '<p class="note" style="margin:0 0 12px">Each team starts with the keepers that save the most picks: where the cost round falls versus where the player ranks (' + escapeHTML(srcs.find(function(s){ return s.id === c.source; }).label) + '). They update when you change a rule, a cost or the rankings. Change any of them, or any cost.' +
+          (nEd ? ' <b>' + (nEd === L.teams.length ? 'Every team has' : nEd + ' team' + (nEd === 1 ? ' has' : 's have')) + ' saved keepers that won\'t update</b>; “Suggest keepers for every team” replaces them.' : '') + '</p>';
         const teamsSorted = L.teams.slice().sort(function(a, b){ return (b.rid === c.my) - (a.rid === c.my); });
         h += '<div class="keep-grid">' + teamsSorted.map(keeperTeamHTML).join('') + '</div>';
       }
@@ -854,7 +865,7 @@
         '<div class="acts">' + (mine ? '<button class="btn go" data-act="autopick">Pick for me</button>' : '<button class="btn" data-act="pause">' + (S.paused ? 'Resume' : 'Pause') + '</button><button class="btn" data-act="tome">Skip to my pick</button>') +
         '<button class="btn" data-act="undo"' + (Object.keys(D.made).some(function(k){ return D.made[k].roster === D.my && !D.made[k].keeper; }) ? '' : ' disabled') + '>Undo my pick</button>' +
         '<button class="btn" data-act="auto">' + (D.auto ? 'Stop auto-drafting' : 'Auto-draft my team') + '</button><button class="btn" data-act="restart">Restart</button></div>'
-      : '<div class="now"><b>Draft complete</b></div>';
+      : '<div class="now"><b>Draft complete</b></div><div class="acts"><button class="btn go" data-act="recap">Back to the recap</button></div>';
     drawPlayers(); drawMine(); drawBoard();
   }
   // keepers that couldn't sit in their cost round (two in one round, or the pick was traded away)
@@ -941,7 +952,7 @@
     return { adj: adj, diff: function(no){ const m = D.made[no]; return m && adj[m.pid] && live[no] ? live[no] - adj[m.pid] : 0; } };
   }
   function drawRecap(){
-    const D = S.D, L = S.L;
+    const D = S.D, L = S.L, proj = S.pool.proj || { season: null, n: 0 }, hasProj = proj.n > 0;
     const teamsRes = L.teams.map(function(t){
       const pids = L.fmt.dyn ? t.players.concat(E.teamPids(t.rid, D.made)) : E.teamPids(t.rid, D.made);
       return { t: t, pids: pids, proj: projPts(pids) };
@@ -964,21 +975,22 @@
     const scored = myPicks.filter(function(x){ return x.i.pos !== 'K' && x.i.pos !== 'DEF' && x.i.rk < 999; });
     const best = scored.slice().sort(function(a, b){ return b.diff - a.diff; });
     let h = '<h1>Your ' + D.season + ' mock</h1><p class="sub">' + escapeHTML(D.lname) + ' · ' + escapeHTML(team(D.my).name) + ' · finished ' + escapeHTML(new Date(D.ended || Date.now()).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })) + '</p>';
-    h += '<div class="recap-top"><div class="card"><h2>Your team</h2><div class="stats"><div class="s"><div class="big num">' + my.proj.total.toLocaleString() + '</div><small>projected starter points</small></div>' +
-      '<div class="s"><div class="big num">' + ord(place) + '</div><small>of ' + teamsRes.length + ' teams</small></div>' +
+    h += '<div class="recap-top"><div class="card"><h2>Your team</h2><div class="stats">' + (!hasProj ? '' : '<div class="s"><div class="big num">' + my.proj.total.toLocaleString() + '</div><small>projected starter points</small></div>' +
+      '<div class="s"><div class="big num">' + ord(place) + '</div><small>of ' + teamsRes.length + ' teams</small></div>') +
       '<div class="s"><div class="big num">' + (value > 0 ? '+' : '') + value + '</div><small>picks of value vs the league average (K, DEF and keepers left out)</small></div></div>' +
       '<div class="lu">' + my.proj.lu.slots.concat(my.proj.lu.bench.map(function(pid){ return { slot: 'BN', pid: pid }; })).map(function(s){
         if(!s.pid) return '<div class="row"><span class="sl">' + slotLbl(s.slot) + '</span><span class="empty">—</span><span></span></div>';
         const i = info(s.pid), pts = i.pts && i.pts[L.fmt.rec];
         return '<div class="row"><span class="sl">' + slotLbl(s.slot) + '</span><span>' + posHTML(i.pos) + ' <b>' + escapeHTML(i.n) + '</b> <span class="muted">' + escapeHTML(i.t) + '</span></span><span class="pk num">' + (pts ? Math.round(pts) + ' pts' : '') + '</span></div>';
       }).join('') + '</div>' +
-      '<p class="muted" style="font-size:12.5px;margin:10px 0 0">Points: Sleeper\'s ' + S.pool.adp.season + ' season projection in ' + FMT_LBL[L.fmt.rec] + ', best lineup. A rough guide until ' + D.season + ' projections exist.</p></div>';
+      '<p class="muted" style="font-size:12.5px;margin:10px 0 0">' + (!hasProj ? 'Sleeper has no season projections right now, so teams aren\'t scored; lineups go by the ranking.' :
+        'Points: Sleeper\'s ' + proj.season + ' season projection in ' + FMT_LBL[L.fmt.rec] + ', best lineup.' + (proj.season < D.season ? ' A rough guide until ' + D.season + ' projections exist.' : '')) + '</p></div>';
     h += '<div class="card"><h2>Best values <span class="n">picks before him minus his rank, keepers left out</span></h2><ul class="vl">' + best.slice(0, 5).map(vrow).join('') + '</ul>' +
       '<h2 style="margin-top:16px">Biggest reaches</h2><ul class="vl">' + best.slice(-3).reverse().filter(function(x){ return x.diff < 0; }).map(vrow).join('') + '</ul>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px"><button class="btn go" data-act="again">Mock again</button><button class="btn" data-act="setup">Change setup</button><button class="btn" data-act="view-board">See the board</button></div></div></div>';
-    h += '<div class="h2">Every team <span class="n">by projected starter points</span></div><div class="teams">' + teamsRes.map(function(x, k){
+    h += '<div class="h2">Every team' + (hasProj ? ' <span class="n">by ' + proj.season + ' projected starter points</span>' : '') + '</div><div class="teams">' + teamsRes.map(function(x, k){
       return '<div class="card' + (x.t.rid === D.my ? ' me' : '') + '" style="' + (x.t.rid === D.my ? 'box-shadow:inset 0 0 0 1.5px var(--accent)' : '') + '"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">' + avHTML(x.t.name, x.t.av) +
-        '<div style="flex:1;min-width:0"><b>' + escapeHTML(x.t.name) + '</b><div class="muted" style="font-size:12.5px">' + ord(k + 1) + ' · ' + x.proj.total.toLocaleString() + ' pts</div></div></div><div class="lu">' +
+        '<div style="flex:1;min-width:0"><b>' + escapeHTML(x.t.name) + '</b><div class="muted" style="font-size:12.5px">' + (hasProj ? ord(k + 1) + ' · ' + x.proj.total.toLocaleString() + ' pts' : escapeHTML(x.t.user)) + '</div></div></div><div class="lu">' +
         x.proj.lu.slots.filter(function(s){ return s.pid; }).map(function(s){ const i = info(s.pid); return '<div class="row"><span class="sl">' + slotLbl(s.slot) + '</span><span>' + posHTML(i.pos) + ' ' + escapeHTML(i.n) + '</span><span></span></div>'; }).join('') + '</div></div>';
     }).join('') + '</div>' + foot();
     app.innerHTML = h;
@@ -986,12 +998,16 @@
   }
 
   // ---------- navigation ----------
-  async function openLeague(lid, then){
+  function goHome(){ clearTimeout(S.timer); S.screen = 'home'; S.D = null; render(); }
+  // then: 'resume' = the mock in progress, 'past' = the finished mock passed in, else setup
+  async function openLeague(lid, then, mock){
     app.innerHTML = '<div class="boot"><span class="spin"></span>Loading your league from Sleeper…</div>';
     try{
       await loadPool();
+      if(!S.user && load(K.user, '')) await loadUser(load(K.user, '')); // opened before the username finished loading
       if(!S.L || S.L.lid !== lid){ S.L = await loadLeague(lid); S.rankCache = {}; }
       S.cfg = cfgFor(S.L);
+      if(then === 'past'){ S.D = mock; S.screen = 'recap'; render(); window.scrollTo(0, 0); return; }
       if(then === 'resume'){
         const cur = load(K.cur + lid, null);
         if(cur && cur.v === 1){ S.D = cur; S.paused = true; S.screen = cur.done ? 'recap' : 'draft'; render(); if(!cur.done) run(); return; }
@@ -1013,9 +1029,9 @@
     if(a === 'resume') return openLeague(b.dataset.lid, 'resume');
     if(a === 'past'){
       const m = load(K.mocks, []).find(function(x){ return x.id === b.dataset.id; }); if(!m) return;
-      openLeague(m.lid).then(function(){ S.D = m; S.screen = 'recap'; render(); });
-      return;
+      return openLeague(m.lid, 'past', m);
     }
+    if(a === 'home') return goHome();
     if(a === 'setup'){ S.screen = 'setup'; render(); return; }
     if(a === 'order'){ c.order = b.dataset.mode; if(c.order === 'custom' && !c.custom) c.custom = null; saveCfg(); drawSetup(); return; }
     if(a === 'reroll'){ c.seed = Math.floor(Math.random() * 1e9); saveCfg(); drawSetup(); return; }
@@ -1024,13 +1040,14 @@
       const t = o[i]; o[i] = o[k]; o[k] = t; c.custom = o; c.order = 'custom'; saveCfg(); drawSetup(); return;
     }
     if(a === 'suggest'){ ensureKeepers(true); saveCfg(); drawSetup(); return; }
-    if(a === 'clear-keepers'){ Object.keys(c.keepers).forEach(function(k){ c.keepers[k] = []; }); saveCfg(); drawSetup(); return; }
+    if(a === 'clear-keepers'){ Object.keys(c.keepers).forEach(function(k){ c.keepers[k] = []; c.edited[k] = true; }); saveCfg(); drawSetup(); return; }
     if(a === 'showall'){ S.ui.showAll[b.dataset.rid] = !S.ui.showAll[b.dataset.rid]; drawSetup(); return; }
     if(a === 'force-snake'){ c.type = 'snake'; if(S.L.targetDraft) S.L.targetDraft.type = 'snake'; saveCfg(); drawSetup(); return; }
     if(a === 'start' || a === 'again' || a === 'restart'){
       if(a === 'restart' && !confirm('Start this mock over?')) return;
       newDraft(); S.screen = 'draft'; render(); run(); window.scrollTo(0, 0); return;
     }
+    if(a === 'recap'){ S.screen = 'recap'; render(); return; }
     if(a === 'view-board'){ S.screen = 'draft'; render(); return; }
     if(!S.D) return;
     if(a === 'draft'){ if(isMine(curNo())) makePick(b.dataset.pid); return; }
@@ -1052,6 +1069,7 @@
       const i = list.indexOf(pid);
       if(el.checked && i < 0 && list.length < S.L.maxKeepers) list.push(pid);
       if(!el.checked && i >= 0) list.splice(i, 1);
+      c.edited[rid] = true;
       saveCfg(); drawSetup(); return;
     }
     if(el.dataset.act === 'cost'){
@@ -1065,16 +1083,16 @@
     else if(k === 'my' || k === 'rounds' || k === 'offset' || k === 'faRound') c[k] = Number(el.value);
     else c[k] = el.value;
     if(k === 'rounds' && c.faRound > c.rounds) c.faRound = c.rounds;
-    if(k === 'source') S.rankCache = {};
+    if(k === 'source'){ S.rankCache = {}; c.srcSet = true; }
     saveCfg(); drawSetup();
   });
   document.querySelector('.top').addEventListener('click', function(e){
     const b = e.target.closest('[data-act]'); if(!b) return;
     e.preventDefault();
-    if(b.dataset.act === 'home'){ clearTimeout(S.timer); S.screen = 'home'; S.D = null; render(); }
+    if(b.dataset.act === 'home') goHome();
     if(b.dataset.act === 'setup' && S.L){ clearTimeout(S.timer); S.screen = 'setup'; render(); }
   });
-  document.addEventListener('visibilitychange', function(){ if(!document.hidden && S.screen === 'draft') run(); });
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden && S.screen === 'draft' && S.D && !S.D.done) run(); });
 
   // ---------- boot ----------
   (async function(){

@@ -4,7 +4,8 @@ Mock drafts with your real Sleeper league: its teams, draft order, traded picks 
 `index.html` is the app, `engine.js` the pure draft engine it loads, `build_pool.py` builds `pool.json` (the player
 pool and rankings). Read `PROJECT_CONTEXT.md` for how it works, its data sources and the keeper rules.
 
-Test the engine with `node --test tests/engine.test.js` (Node 18+, no dependencies) after any change to `engine.js`.
+Test the engine with `node --test tests/engine.test.js` (Node 18+, no dependencies) after any change to `engine.js`,
+and `python -m unittest discover tests` after any change to `build_pool.py`.
 
 ## Security rules (public repo)
 
